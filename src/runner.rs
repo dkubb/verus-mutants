@@ -52,6 +52,7 @@ pub struct RunOptions<'a> {
     pub selected_files: &'a [PathBuf],
     pub baseline: Option<&'a Path>,
     pub jobs: usize,
+    pub in_place: bool,
 }
 
 pub fn run(options: RunOptions<'_>) -> Result<()> {
@@ -73,12 +74,14 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
         selected_files,
         baseline,
         jobs,
+        in_place,
     } = options;
     anyhow::ensure!(jobs > 0, "--jobs must be greater than zero");
     anyhow::ensure!(
         jobs == 1 || !fail_fast,
         "--fail-fast is supported only with --jobs 1"
     );
+    anyhow::ensure!(!in_place || jobs == 1, "--in-place requires --jobs 1");
     if let Some(rate) = minimum_kill_rate {
         anyhow::ensure!(
             (0.0..=1.0).contains(&rate),
@@ -88,6 +91,11 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
     let mut loaded = config::load(manifest)?;
     enable_redundancy(&mut loaded, redundancy, selected_operators);
     let root = &loaded.root;
+    let live = if in_place {
+        Some(InPlace::open(root)?)
+    } else {
+        None
+    };
     let accepted = baseline.map(baseline::load).transpose()?;
     let mut mutants = discover_all(&loaded, manual_only, automatic_only)?;
     let discovered = mutants.clone();
@@ -164,6 +172,7 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
             &loaded.config.verification,
             &dependents,
             fail_fast,
+            live.as_ref(),
         )?
     } else {
         std::thread::scope(|scope| -> Result<Vec<MutantResult>> {
@@ -172,7 +181,15 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
                 let verification = &loaded.config.verification;
                 let dependents = &dependents;
                 handles.push(scope.spawn(move || {
-                    execute_worker(worker, root, assignment, verification, dependents, false)
+                    execute_worker(
+                        worker,
+                        root,
+                        assignment,
+                        verification,
+                        dependents,
+                        false,
+                        None,
+                    )
                 }));
             }
             let mut combined = Vec::new();
@@ -320,6 +337,60 @@ fn report_baseline(verdict: &baseline::Verdict) {
     }
 }
 
+struct InPlace {
+    target: PathBuf,
+    recovery: PathBuf,
+    _lock: fs::File,
+}
+
+impl InPlace {
+    fn open(root: &Path) -> Result<Self> {
+        let root = root.canonicalize().context("resolving the checkout path")?;
+        let state = root.join("target/verus-mutants");
+        fs::create_dir_all(&state)?;
+        let lock = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(state.join("in-place.lock"))?;
+        lock.try_lock()
+            .context("locking checkout for an in-place campaign")?;
+        let recovery = state.join("in-place-original.json");
+        anyhow::ensure!(
+            !recovery.try_exists()?,
+            "inspect the previous mutation backup at {} before continuing",
+            recovery.display()
+        );
+        let target = cargo_metadata::MetadataCommand::new()
+            .current_dir(&root)
+            .no_deps()
+            .exec()
+            .context("resolving the checkout's Cargo target")?
+            .target_directory
+            .into_std_path_buf();
+        anyhow::ensure!(
+            !target.starts_with(&root) || target.starts_with(root.join("target")),
+            "use target/ or a Cargo target directory outside the checkout for this experiment"
+        );
+        Ok(Self {
+            target,
+            recovery,
+            _lock: lock,
+        })
+    }
+
+    fn backup(&self, mutant: &Mutant, original: &str) -> Result<()> {
+        let backup = fs::File::create_new(&self.recovery)?;
+        serde_json::to_writer(
+            &backup,
+            &serde_json::json!({"file": mutant.file, "original": original}),
+        )?;
+        backup.sync_all()?;
+        Ok(())
+    }
+}
+
 fn execute_worker(
     worker: usize,
     root: &Path,
@@ -327,11 +398,17 @@ fn execute_worker(
     verification: &config::VerificationConfig,
     dependents: &Dependents,
     fail_fast: bool,
+    live: Option<&InPlace>,
 ) -> Result<Vec<MutantResult>> {
-    let sandbox = TempDir::new().context("creating campaign worker sandbox")?;
-    let source = sandbox.path().join("source");
-    let target = sandbox.path().join("target");
-    materialize::copy_project(root, &source)?;
+    let sandbox;
+    let (source, target) = if let Some(live) = live {
+        (root.to_owned(), live.target.clone())
+    } else {
+        sandbox = TempDir::new().context("creating campaign worker sandbox")?;
+        let source = sandbox.path().join("source");
+        materialize::copy_project(root, &source)?;
+        (source, sandbox.path().join("target"))
+    };
     let log_root = root.join("target/verus-mutants/logs");
     let commands = baseline_commands(&mutants, verification, worker, dependents)?;
     for (key, baseline) in &commands {
@@ -352,9 +429,22 @@ fn execute_worker(
     for mutant in mutants {
         eprintln!("worker {worker} mutant {}: {}", mutant.id, mutant.operator);
         let mutated_path = source.join(&mutant.file);
+        if live.is_some() {
+            anyhow::ensure!(
+                mutant
+                    .file
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    && mutated_path.canonicalize()? == root.canonicalize()?.join(&mutant.file),
+                "in-place mutation requires a regular checkout path"
+            );
+        }
         let original_source = fs::read_to_string(&mutated_path)
             .with_context(|| format!("reading {} before mutation", mutated_path.display()))?;
         let mutated = materialize::mutated_source(&original_source, &mutant)?;
+        if let Some(live) = live {
+            live.backup(&mutant, &original_source)?;
+        }
         fs::write(&mutated_path, &mutated)
             .with_context(|| format!("applying mutation to {}", mutated_path.display()))?;
         let mut verified_packages = Vec::new();
@@ -374,8 +464,19 @@ fn execute_worker(
         } else {
             oracle::execute(&source, &target, &mutant, verification, worker)
         };
+        if let Some(live) = live {
+            anyhow::ensure!(
+                fs::read(&mutated_path)? == mutated.as_bytes(),
+                "source changed during mutation; preserving {}. Original saved at {}",
+                mutated_path.display(),
+                live.recovery.display()
+            );
+        }
         fs::write(&mutated_path, original_source)
             .with_context(|| format!("restoring {} after mutation", mutated_path.display()))?;
+        if let Some(live) = live {
+            fs::remove_file(&live.recovery)?;
+        }
         let execution = execution?;
         let log = PathBuf::from(format!("target/verus-mutants/logs/{}.log", mutant.id));
         fs::write(root.join(&log), &execution.output)?;
@@ -700,6 +801,7 @@ mod tests {
             &verification,
             &Default::default(),
             false,
+            None,
         )
         .unwrap();
         assert_eq!(results.len(), 1);
@@ -712,6 +814,7 @@ mod tests {
             &verification,
             &Default::default(),
             false,
+            None,
         )
         .unwrap_err();
         assert!(err.to_string().contains("baseline timed out"), "{err}");

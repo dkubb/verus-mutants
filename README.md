@@ -219,6 +219,17 @@ The manual mutant's package is inferred from its file and its oracle defaults to
 Verus. A nonstandard test or command oracle can set `kind`, `command`,
 `required_test_count`, and `expected_pattern` under `[manual_mutant.oracle]`.
 
+## Experimental in-place runs
+
+`cargo verus-mutants run --in-place --jobs 1` applies mutants serially in the
+current checkout and uses its configured Cargo target across invocations.
+Use `target/`, a directory below it, or a target outside the checkout.
+Use a disposable checkout with no other writers. The runner saves the original
+file in `target/verus-mutants/in-place-original.json` before each edit. If the
+process is interrupted or detects a competing edit, inspect that backup and
+the source before restoring anything. Remove the backup once reconciled.
+An editor save can race the application or restoration of a mutant.
+
 ## Mutation and oracle semantics
 
 Ghost code is never mutated: `let ghost`, `let tracked`, `Ghost<T>` and

@@ -95,7 +95,10 @@ struct RunArgs {
     /// no longer exist.
     #[arg(long)]
     baseline: Option<PathBuf>,
-    /// Number of isolated mutation workers.
+    /// Use the current checkout and its Cargo target (experimental, one worker).
+    #[arg(long)]
+    in_place: bool,
+    /// Number of mutation workers.
     #[arg(long, default_value_t = 1)]
     jobs: usize,
 }
@@ -132,6 +135,7 @@ fn main() -> Result<()> {
             in_diff: None,
             files: Vec::new(),
             baseline: None,
+            in_place: false,
             jobs: 1,
         }))
     }) {
@@ -153,6 +157,7 @@ fn main() -> Result<()> {
             in_diff: args.in_diff.as_deref(),
             selected_files: &args.files,
             baseline: args.baseline.as_deref(),
+            in_place: args.in_place,
             jobs: args.jobs,
         }),
     }
