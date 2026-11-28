@@ -352,9 +352,11 @@ fn execute_worker(
     for mutant in mutants {
         eprintln!("worker {worker} mutant {}: {}", mutant.id, mutant.operator);
         let mutated_path = source.join(&mutant.file);
-        let original_source = fs::read(&mutated_path)
+        let original_source = fs::read_to_string(&mutated_path)
             .with_context(|| format!("reading {} before mutation", mutated_path.display()))?;
-        materialize::apply(&source, &mutant)?;
+        let mutated = materialize::mutated_source(&original_source, &mutant)?;
+        fs::write(&mutated_path, &mutated)
+            .with_context(|| format!("applying mutation to {}", mutated_path.display()))?;
         let mut verified_packages = Vec::new();
         let execution = if mutant.is_redundancy() {
             oracle::execute_redundancy(

@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use walkdir::WalkDir;
 
 use crate::model::Mutant;
@@ -39,10 +39,7 @@ fn excluded(root: &Path, path: &Path) -> bool {
     })
 }
 
-pub fn apply(root: &Path, mutant: &Mutant) -> Result<()> {
-    let path = root.join(&mutant.file);
-    let mut source = fs::read_to_string(&path)
-        .with_context(|| format!("reading mutant target {}", path.display()))?;
+pub fn mutated_source(source: &str, mutant: &Mutant) -> Result<String> {
     if mutant.expected_occurrences > 1 {
         let count = source.matches(&mutant.original).count();
         anyhow::ensure!(
@@ -52,12 +49,10 @@ pub fn apply(root: &Path, mutant: &Mutant) -> Result<()> {
             mutant.expected_occurrences,
             count
         );
-        source = source.replace(&mutant.original, &mutant.replacement);
-        return fs::write(&path, source)
-            .with_context(|| format!("writing mutant target {}", path.display()));
+        return Ok(source.replace(&mutant.original, &mutant.replacement));
     }
     anyhow::ensure!(
-        mutant.end <= source.len(),
+        source.get(mutant.start..mutant.end).is_some(),
         "mutant {} span is outside its source",
         mutant.id
     );
@@ -66,6 +61,7 @@ pub fn apply(root: &Path, mutant: &Mutant) -> Result<()> {
         "mutant {} context changed",
         mutant.id
     );
+    let mut source = source.to_owned();
     source.replace_range(mutant.start..mutant.end, &mutant.replacement);
-    fs::write(&path, source).with_context(|| format!("writing mutant target {}", path.display()))
+    Ok(source)
 }
