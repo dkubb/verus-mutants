@@ -27,7 +27,7 @@ pub struct Worker<'a> {
     pub target: &'a std::path::Path,
 }
 
-/// Substitute the package, module and function, and the worker index,
+/// Substitute the mutant ID, package, module and function, and the worker index,
 /// source and target paths. Values inserted into the template remain literal.
 ///
 /// `{module}` is the Verus module path of the mutated file, derived from its
@@ -39,7 +39,8 @@ pub fn expand(template: &[String], mutant: &Mutant, worker: Worker<'_>) -> Vec<S
     let index = worker.index.to_string();
     let source = worker.source.to_string_lossy();
     let target = worker.target.to_string_lossy();
-    let tokens: [(&str, &str); 6] = [
+    let tokens: [(&str, &str); 7] = [
+        ("{id}", &mutant.id),
         (
             "{package}",
             mutant.oracle.package.as_deref().unwrap_or(&mutant.package),
@@ -573,12 +574,14 @@ mod tests {
             "--verify-module",
             "{module}",
             "--fn={function}",
+            "{id}",
         ]
         .into_iter()
         .map(String::from)
         .collect();
         let mut m = mutant(OracleKind::Verus);
         m.package = "my-crate".into();
+        m.id = "selected-{worker}-{target}".into();
         m.function = Some("run-{target}".into());
         for (file, module) in [
             ("crates/x/src/mgr_rc.rs", "mgr_rc"),
@@ -607,6 +610,7 @@ mod tests {
                     "--verify-module",
                     module,
                     "--fn=run-{target}",
+                    "selected-{worker}-{target}"
                 ],
                 "{file}"
             );

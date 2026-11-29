@@ -162,8 +162,11 @@ timeout_seconds = 240
 # need longer than one mutant (default: timeout_seconds).
 baseline_timeout_seconds = 900
 
+# Without baseline_command, the original is checked for each distinct expanded
+# oracle command. Set baseline_command without {id} to share a clean check
+# across IDs that use the same baseline.
 # Command placeholders (verification.command, baseline_command and command
-# oracles): {package}; {module}, the Verus module path of the mutated file
+# oracles): {id}, the exact mutation ID from list --json; {package}; {module}, the Verus module path of the mutated file
 # below src/ (a/b.rs gives a::b, lib.rs gives the crate name); {function}, the
 # mutated function; {worker}, the zero-based --jobs worker index; {source} and
 # {target}, the worker's isolated source tree (the command's working

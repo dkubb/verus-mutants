@@ -213,6 +213,38 @@ fn reads_a_separate_config_against_the_selected_workspace() {
         .all(|row| row["outcome"] == "killed-by-proof"));
 }
 
+#[test]
+fn passes_the_listed_id_to_the_mutant_oracle() {
+    let project = project("exit 1");
+    let dir = project.path();
+    fs::write(dir.join(".verus-mutants.toml"), r#"
+[verification]
+baseline_command = ['sh', '-c', 'echo "verification results:: 1 verified, 0 errors"']
+command = ['sh', '-c', 'echo "$1" > received-id; echo "error: postcondition not satisfied"; exit 1', 'oracle', '{id}']
+"#).unwrap();
+    let listed = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+        .current_dir(dir)
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(listed.status.success());
+    let inventory: Vec<serde_json::Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    let id = inventory[0]["id"].as_str().unwrap();
+    let output = run(dir, &["--mutant", id]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["results"].as_array().unwrap().len(), 1);
+    assert_eq!(report["results"][0]["mutant"]["id"], id);
+    assert_eq!(
+        fs::read_to_string(dir.join("received-id")).unwrap().trim(),
+        id
+    );
+}
+
 const RUST_ONLY: &str = "pub fn positive(x: i32) -> bool { x > 0 }";
 
 fn rust_only_project() -> tempfile::TempDir {
