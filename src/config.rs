@@ -197,21 +197,30 @@ pub struct LoadedConfig {
     pub config: Config,
 }
 
-pub fn load(path: &Path) -> Result<LoadedConfig> {
+pub fn load(path: &Path, override_config: Option<&Path>) -> Result<LoadedConfig> {
+    let kind =
+        fs::metadata(path).with_context(|| format!("reading manifest path {}", path.display()))?;
     let (root, config_path) =
-        if path.is_dir() || path.file_name().is_some_and(|n| n == "Cargo.toml") {
+        if kind.is_dir() || path.file_name().is_some_and(|n| n == "Cargo.toml") {
             let mut command = MetadataCommand::new();
-            if path.is_dir() {
+            if kind.is_dir() {
                 command.current_dir(path);
             } else {
                 command.manifest_path(path);
             }
             command.no_deps();
             let metadata = command.exec().context("discovering Cargo workspace root")?;
-            let root = metadata.workspace_root.as_std_path().to_path_buf();
+            let root = metadata
+                .workspace_root
+                .canonicalize()
+                .context("resolving workspace root")?;
             let config_path = root.join(".verus-mutants.toml");
             (root, config_path)
         } else {
+            anyhow::ensure!(
+                override_config.is_none(),
+                "--config requires a workspace directory or Cargo.toml as --manifest-path"
+            );
             let absolute = path
                 .canonicalize()
                 .context("canonicalizing mutation configuration")?;
@@ -221,13 +230,14 @@ pub fn load(path: &Path) -> Result<LoadedConfig> {
                 .to_path_buf();
             (root, absolute)
         };
-    if !config_path.is_file() {
+    let config_path = override_config.unwrap_or(&config_path);
+    if override_config.is_none() && !config_path.is_file() {
         return Ok(LoadedConfig {
             root,
             config: Config::default(),
         });
     }
-    let text = fs::read_to_string(&config_path)
+    let text = fs::read_to_string(config_path)
         .with_context(|| format!("reading {}", config_path.display()))?;
     let config =
         toml::from_str(&text).with_context(|| format!("parsing {}", config_path.display()))?;
@@ -339,7 +349,7 @@ mod tests {
         .unwrap();
         fs::write(member.join("src/lib.rs"), "verus! {}\n").unwrap();
 
-        let loaded = load(&member).unwrap();
+        let loaded = load(&member, None).unwrap();
         assert_eq!(loaded.root, workspace.path().canonicalize().unwrap());
     }
 }

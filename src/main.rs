@@ -41,6 +41,9 @@ struct CommonArgs {
     /// Workspace directory, Cargo.toml, or optional .verus-mutants.toml.
     #[arg(long, default_value = ".")]
     manifest_path: PathBuf,
+    /// Load this mutation configuration while retaining the selected workspace.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Emit machine-readable JSON.
     #[arg(long)]
     json: bool,
@@ -119,6 +122,7 @@ fn main() -> Result<()> {
         Command::Run(Box::new(RunArgs {
             common: CommonArgs {
                 manifest_path: PathBuf::from("."),
+                config: None,
                 json: false,
                 redundancy: false,
             },
@@ -139,9 +143,13 @@ fn main() -> Result<()> {
             jobs: 1,
         }))
     }) {
-        Command::List(args) => runner::list(&args.manifest_path, args.json, args.redundancy),
+        Command::List(args) => runner::list(
+            config::load(&args.manifest_path, args.config.as_deref())?,
+            args.json,
+            args.redundancy,
+        ),
         Command::Run(args) => runner::run(runner::RunOptions {
-            manifest: &args.common.manifest_path,
+            loaded: config::load(&args.common.manifest_path, args.common.config.as_deref())?,
             json: args.common.json,
             redundancy: args.common.redundancy,
             manual_only: args.manual_only,

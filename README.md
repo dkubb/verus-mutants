@@ -219,6 +219,12 @@ The manual mutant's package is inferred from its file and its oracle defaults to
 Verus. A nonstandard test or command oracle can set `kind`, `command`,
 `required_test_count`, and `expected_pattern` under `[manual_mutant.oracle]`.
 
+The `list` and `run` commands accept `--config <path>` to read the full mutation
+configuration from a separate file. The project selected by `--manifest-path`
+still supplies the source and Cargo workspace. The explicit configuration must
+exist. Combining a standalone mutation manifest with another configuration is
+an error.
+
 ## Experimental in-place runs
 
 `cargo verus-mutants run --in-place --jobs 1` applies mutants serially in the

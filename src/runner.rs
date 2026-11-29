@@ -27,15 +27,14 @@ fn enable_redundancy(loaded: &mut config::LoadedConfig, all: bool, selected: &[S
     operators.dead_refusal |= wanted("dead-refusal");
 }
 
-pub fn list(manifest: &Path, json: bool, redundancy: bool) -> Result<()> {
-    let mut loaded = config::load(manifest)?;
+pub fn list(mut loaded: config::LoadedConfig, json: bool, redundancy: bool) -> Result<()> {
     enable_redundancy(&mut loaded, redundancy, &[]);
     let mutants = discover_all(&loaded, false, false)?;
     report::print_list(&mutants, json)
 }
 
 pub struct RunOptions<'a> {
-    pub manifest: &'a Path,
+    pub loaded: config::LoadedConfig,
     pub json: bool,
     pub redundancy: bool,
     pub manual_only: bool,
@@ -57,7 +56,7 @@ pub struct RunOptions<'a> {
 
 pub fn run(options: RunOptions<'_>) -> Result<()> {
     let RunOptions {
-        manifest,
+        mut loaded,
         json,
         redundancy,
         manual_only,
@@ -88,7 +87,6 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
             "--minimum-kill-rate must be between 0 and 1"
         );
     }
-    let mut loaded = config::load(manifest)?;
     enable_redundancy(&mut loaded, redundancy, selected_operators);
     let root = &loaded.root;
     let live = if in_place {
@@ -781,7 +779,7 @@ mod tests {
     #[test]
     fn baseline_command_expands_package_per_mutant_package() {
         let project = project();
-        let loaded = config::load(project.path()).unwrap();
+        let loaded = config::load(project.path(), None).unwrap();
         let mutants = discover_all(&loaded, false, false).unwrap();
         let verification = config::VerificationConfig {
             baseline_command: vec!["verify".into(), "-p".into(), "{package}".into()],
@@ -807,7 +805,7 @@ mod tests {
     fn a_slow_baseline_gets_the_baseline_timeout_not_the_mutant_timeout() {
         let project = project();
         fs::create_dir_all(project.path().join("target/verus-mutants/logs")).unwrap();
-        let loaded = config::load(project.path()).unwrap();
+        let loaded = config::load(project.path(), None).unwrap();
         let mut mutants = discover_all(&loaded, false, false).unwrap();
         mutants.truncate(1);
         let sh = |script: &str| vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()];
@@ -848,7 +846,7 @@ mod tests {
     #[test]
     fn zero_config_discovers_exec_mutants() {
         let project = project();
-        let loaded = config::load(project.path()).unwrap();
+        let loaded = config::load(project.path(), None).unwrap();
         let mutants = discover_all(&loaded, false, false).unwrap();
 
         assert!(!mutants.is_empty());
@@ -877,7 +875,7 @@ with = "true"
 "#,
         )
         .unwrap();
-        let loaded = config::load(project.path()).unwrap();
+        let loaded = config::load(project.path(), None).unwrap();
         let mutants = discover_all(&loaded, true, false).unwrap();
 
         assert_eq!(mutants.len(), 1);

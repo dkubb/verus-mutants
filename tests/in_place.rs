@@ -137,6 +137,82 @@ fn refuses_to_mutate_a_symlinked_source() {
     );
 }
 
+fn configured(manifest: &Path, config: &Path, action: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+        .arg(action)
+        .arg("--manifest-path")
+        .arg(manifest)
+        .arg("--config")
+        .arg(config)
+        .arg("--json")
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn reports_a_missing_external_configuration() {
+    let project = project("exit 1");
+    let missing = project.path().join("absent.toml");
+    expect_error(
+        configured(project.path(), &missing, "list"),
+        missing.to_str().unwrap(),
+    );
+}
+
+#[test]
+fn reports_a_missing_workspace_path() {
+    let project = project("exit 1");
+    let missing = project.path().join("absent-workspace");
+    let config = project.path().join(".verus-mutants.toml");
+    expect_error(
+        configured(&missing, &config, "list"),
+        missing.to_str().unwrap(),
+    );
+}
+
+#[test]
+fn rejects_two_explicit_configuration_paths() {
+    let project = project("exit 1");
+    let manifest = project.path().join(".verus-mutants.toml");
+    let config = project.path().join("other.toml");
+    fs::write(&config, "").unwrap();
+    expect_error(
+        configured(&manifest, &config, "list"),
+        "--config requires a workspace directory or Cargo.toml",
+    );
+}
+
+#[test]
+fn reads_a_separate_config_against_the_selected_workspace() {
+    let project = project("exit 1");
+    let configs = tempfile::tempdir().unwrap();
+    let config = configs.path().join("probe.toml");
+    fs::write(
+        project.path().join(".verus-mutants.toml"),
+        "[project]\nexclude_functions = ['both']\n",
+    )
+    .unwrap();
+    fs::write(&config, "[verification]\nbaseline_command=['sh','-c','echo \"verification results:: 1 verified, 0 errors\"']\ncommand=['sh','-c','echo \"error: postcondition not satisfied\"; exit 1']").unwrap();
+    let list = configured(project.path(), &config, "list");
+    assert!(list.status.success());
+    let inventory: Vec<serde_json::Value> = serde_json::from_slice(&list.stdout).unwrap();
+    assert_eq!(inventory.len(), 2);
+
+    let results = configured(&project.path().join("Cargo.toml"), &config, "run");
+    assert!(
+        results.status.success(),
+        "{}",
+        String::from_utf8_lossy(&results.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&results.stdout).unwrap();
+    assert_eq!(report["results"].as_array().unwrap().len(), 2);
+    assert!(report["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["outcome"] == "killed-by-proof"));
+}
+
 const RUST_ONLY: &str = "pub fn positive(x: i32) -> bool { x > 0 }";
 
 fn rust_only_project() -> tempfile::TempDir {
