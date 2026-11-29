@@ -391,6 +391,48 @@ impl InPlace {
     }
 }
 
+fn with_edit<T>(
+    source: &Path,
+    mutant: &Mutant,
+    live: Option<&InPlace>,
+    oracle: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let mutated_path = source.join(&mutant.file);
+    if live.is_some() {
+        anyhow::ensure!(
+            mutant
+                .file
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                && mutated_path.canonicalize()? == source.canonicalize()?.join(&mutant.file),
+            "in-place mutation requires a regular checkout path"
+        );
+    }
+    let original_source = fs::read_to_string(&mutated_path)
+        .with_context(|| format!("reading {} before mutation", mutated_path.display()))?;
+    let mutated = materialize::mutated_source(&original_source, mutant)?;
+    if let Some(live) = live {
+        live.backup(mutant, &original_source)?;
+    }
+    fs::write(&mutated_path, &mutated)
+        .with_context(|| format!("applying mutation to {}", mutated_path.display()))?;
+    let execution = oracle();
+    if let Some(live) = live {
+        anyhow::ensure!(
+            fs::read(&mutated_path)? == mutated.as_bytes(),
+            "source changed during mutation; preserving {}. Original saved at {}",
+            mutated_path.display(),
+            live.recovery.display()
+        );
+    }
+    fs::write(&mutated_path, original_source)
+        .with_context(|| format!("restoring {} after mutation", mutated_path.display()))?;
+    if let Some(live) = live {
+        fs::remove_file(&live.recovery)?;
+    }
+    execution
+}
+
 fn execute_worker(
     worker: usize,
     root: &Path,
@@ -433,56 +475,25 @@ fn execute_worker(
     let mut results = Vec::new();
     for mutant in mutants {
         eprintln!("worker {worker} mutant {}: {}", mutant.id, mutant.operator);
-        let mutated_path = source.join(&mutant.file);
-        if live.is_some() {
-            anyhow::ensure!(
-                mutant
-                    .file
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)))
-                    && mutated_path.canonicalize()? == root.canonicalize()?.join(&mutant.file),
-                "in-place mutation requires a regular checkout path"
-            );
-        }
-        let original_source = fs::read_to_string(&mutated_path)
-            .with_context(|| format!("reading {} before mutation", mutated_path.display()))?;
-        let mutated = materialize::mutated_source(&original_source, &mutant)?;
-        if let Some(live) = live {
-            live.backup(&mutant, &original_source)?;
-        }
-        fs::write(&mutated_path, &mutated)
-            .with_context(|| format!("applying mutation to {}", mutated_path.display()))?;
         let mut verified_packages = Vec::new();
-        let execution = if mutant.is_redundancy() {
-            oracle::execute_redundancy(
-                &source,
-                &target,
-                &mutant,
-                verification,
-                worker,
-                &reverify_packages(&mutant, dependents),
-            )
-            .map(|(execution, ran)| {
-                verified_packages = ran;
-                execution
-            })
-        } else {
-            oracle::execute(&source, &target, &mutant, verification, worker)
-        };
-        if let Some(live) = live {
-            anyhow::ensure!(
-                fs::read(&mutated_path)? == mutated.as_bytes(),
-                "source changed during mutation; preserving {}. Original saved at {}",
-                mutated_path.display(),
-                live.recovery.display()
-            );
-        }
-        fs::write(&mutated_path, original_source)
-            .with_context(|| format!("restoring {} after mutation", mutated_path.display()))?;
-        if let Some(live) = live {
-            fs::remove_file(&live.recovery)?;
-        }
-        let execution = execution?;
+        let execution = with_edit(&source, &mutant, live, || {
+            if mutant.is_redundancy() {
+                oracle::execute_redundancy(
+                    &source,
+                    &target,
+                    &mutant,
+                    verification,
+                    worker,
+                    &reverify_packages(&mutant, dependents),
+                )
+                .map(|(execution, ran)| {
+                    verified_packages = ran;
+                    execution
+                })
+            } else {
+                oracle::execute(&source, &target, &mutant, verification, worker)
+            }
+        })?;
         let log = PathBuf::from(format!("target/verus-mutants/logs/{}.log", mutant.id));
         fs::write(root.join(&log), &execution.output)?;
         eprintln!(
