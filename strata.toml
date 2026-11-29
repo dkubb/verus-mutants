@@ -71,7 +71,7 @@ depends_on = ["model"]
 # The orchestrator. It reaches Verus output only through `oracle`.
 [[crate.module]]
 path = "runner"
-depends_on = ["baseline", "cargo", "config", "discover", "materialize", "model", "oracle", "report", "rust"]
+depends_on = ["baseline", "cargo", "config", "discover", "materialize", "model", "oracle", "process", "report", "rust"]
 
 # Source syntax: one `verus_syn` release parses every supported Verus release,
 # and only discovery may use it.

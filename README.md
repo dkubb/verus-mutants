@@ -239,6 +239,19 @@ process is interrupted or detects a competing edit, inspect that backup and
 the source before restoring anything. Remove the backup once reconciled.
 An editor save can race the application or restoration of a mutant.
 
+An in-place supervisor can set `VERUS_MUTANTS_LIFECYCLE` to an absolute
+executable path. The runner invokes it in the workspace with two arguments,
+the phase (`prepare`, `applied`, `restoring`, or `restored`) and mutant ID. Each call must
+exit successfully for the campaign to continue. A rejected `prepare` leaves
+the source untouched and creates no backup. A rejected `applied` skips the
+oracle and still attempts restoration. A rejected `restoring` leaves the
+mutant and its saved original in place. A rejected `restored` leaves the
+restored source and its backup for inspection. The runner checks source
+contents before and after each callback and preserves competing edits. Each
+callback uses the configured mutant timeout and the oracle process supervisor.
+An application write failure preserves its backup for manual inspection.
+Setting the hook for an isolated run is an error.
+
 ## Mutation and oracle semantics
 
 Ghost code is never mutated: `let ghost`, `let tracked`, `Ghost<T>` and

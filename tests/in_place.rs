@@ -321,6 +321,212 @@ command = ['sh', '-c', 'grep -q "x >= 0" src/lib.rs && touch received-mutant; ex
     assert!(!dir.join(BACKUP).exists());
 }
 
+#[cfg(unix)]
+mod lifecycle {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const PHASES: [&str; 4] = ["prepare", "applied", "restoring", "restored"];
+    const CONCURRENT: &str = "newer editor contents\n";
+
+    fn with_hook(
+        reject: &str,
+        edit_during: &str,
+        oracle: &str,
+    ) -> (tempfile::TempDir, Output, Vec<String>) {
+        let project = project(oracle);
+        let hook = project.path().join("hook");
+        fs::write(
+            &hook,
+            r#"#!/bin/sh
+set -eu
+case "$1" in
+    applied|restoring) if grep -q 'a && b' src/lib.rs; then exit 2; fi ;;
+    prepare|restored) grep -q 'a && b' src/lib.rs ;;
+    *) exit 2 ;;
+esac
+echo "$1 $2" >> phases
+if [ "$1" = "$EDIT_DURING" ]; then echo 'newer editor contents' > src/lib.rs; fi
+echo noise-on-stdout
+case "|$REJECT|" in *"|$1|"*) exit 1 ;; esac
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+            .current_dir(project.path())
+            .env("VERUS_MUTANTS_LIFECYCLE", hook)
+            .env("REJECT", reject)
+            .env("EDIT_DURING", edit_during)
+            .args(["run", "--in-place", "--limit", "1", "--json"])
+            .output()
+            .unwrap();
+        let calls = fs::read_to_string(project.path().join("phases")).unwrap();
+        let mut id = None;
+        let mut phases = Vec::new();
+        for line in calls.lines() {
+            let (phase, actual) = line.split_once(' ').unwrap();
+            assert_eq!(*id.get_or_insert(actual), actual);
+            phases.push(phase.to_owned());
+        }
+        (project, output, phases)
+    }
+
+    #[test]
+    fn observes_both_writes_and_keeps_json_stdout() {
+        let (project, output, phases) = with_hook(
+            "",
+            "",
+            "touch verified; echo 'error: postcondition not satisfied'; exit 1",
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(summary["results"][0]["outcome"], "killed-by-proof");
+        assert_eq!(phases, PHASES);
+        assert!(project.path().join("verified").exists());
+        assert_eq!(
+            fs::read_to_string(project.path().join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+        assert!(!project.path().join(BACKUP).exists());
+    }
+
+    #[test]
+    fn a_rejected_hook_stops_at_the_authorized_boundary() {
+        for (reject, calls, ran, restored, backup) in [
+            ("prepare", &PHASES[..1], false, true, false),
+            ("applied", &PHASES[..], false, true, false),
+            ("restoring", &PHASES[..3], true, false, true),
+            ("restored", &PHASES[..], true, true, true),
+        ] {
+            let (project, output, phases) = with_hook(
+                reject,
+                "",
+                "touch verified; echo 'error: postcondition not satisfied'; exit 1",
+            );
+            expect_error(output, &format!("{reject} lifecycle hook"));
+            assert_eq!(phases, calls, "{reject}");
+            let dir = project.path();
+            assert_eq!(dir.join("verified").exists(), ran, "{reject}");
+            assert_eq!(
+                fs::read_to_string(dir.join("src/lib.rs")).unwrap() == ORIGINAL,
+                restored,
+                "{reject}"
+            );
+            assert_eq!(dir.join(BACKUP).exists(), backup, "{reject}");
+        }
+    }
+
+    #[test]
+    fn reports_both_rejected_application_and_restoration() {
+        let (project, output, phases) = with_hook("applied|restoring", "", "touch verified");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            !output.status.success()
+                && stderr.contains("applied lifecycle hook")
+                && stderr.contains("restoring lifecycle hook"),
+            "{stderr}"
+        );
+        assert_eq!(phases, PHASES[..3]);
+        assert!(project.path().join(BACKUP).is_file());
+        assert!(!project.path().join("verified").exists());
+    }
+
+    #[test]
+    fn rejects_a_hook_in_an_isolated_campaign() {
+        let project = project("exit 1");
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+            .env("VERUS_MUTANTS_LIFECYCLE", "unused")
+            .current_dir(project.path())
+            .arg("run")
+            .output()
+            .unwrap();
+        expect_error(output, "requires --in-place");
+    }
+
+    #[test]
+    fn competing_edits_before_or_during_hooks_survive() {
+        for (during, calls, backed_up) in [
+            ("prepare", &PHASES[..1], false),
+            ("applied", &PHASES[..2], true),
+            ("oracle", &PHASES[..2], true),
+            ("restoring", &PHASES[..3], true),
+            ("restored", &PHASES[..], true),
+        ] {
+            let oracle = if during == "oracle" {
+                "echo 'newer editor contents' > src/lib.rs; echo 'verification results:: 1 verified, 0 errors'"
+            } else {
+                "echo 'verification results:: 1 verified, 0 errors'"
+            };
+            let (project, output, phases) = with_hook("", during, oracle);
+            expect_error(output, "source changed during mutation");
+            assert_eq!(phases, calls, "{during}");
+            assert_eq!(
+                fs::read_to_string(project.path().join("src/lib.rs")).unwrap(),
+                CONCURRENT,
+                "{during}"
+            );
+            assert_eq!(project.path().join(BACKUP).exists(), backed_up, "{during}");
+        }
+    }
+
+    #[test]
+    fn a_stalled_prepare_times_out_before_the_source_is_touched() {
+        use std::io::Write;
+        let fixture = project("exit 1");
+        let dir = fixture.path();
+        let mut config = fs::OpenOptions::new()
+            .append(true)
+            .open(dir.join(".verus-mutants.toml"))
+            .unwrap();
+        writeln!(config, "timeout_seconds = 1").unwrap();
+        drop(config);
+        let hook = dir.join("hook");
+        fs::write(&hook, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+            .current_dir(dir)
+            .env("VERUS_MUTANTS_LIFECYCLE", hook)
+            .args(["run", "--in-place", "--limit", "1", "--json"])
+            .output()
+            .unwrap();
+        expect_error(output, "timed out");
+        assert_eq!(
+            fs::read_to_string(dir.join("src/lib.rs")).unwrap(),
+            ORIGINAL
+        );
+        assert!(!dir.join(BACKUP).exists());
+    }
+
+    #[test]
+    fn requires_an_existing_absolute_hook() {
+        let project = project("exit 1");
+        let inert = project.path().join("inert");
+        fs::write(&inert, "").unwrap();
+        fs::set_permissions(&inert, fs::Permissions::from_mode(0o644)).unwrap();
+        for (hook, reason) in [
+            (inert, "no executable permissions"),
+            (project.path().to_owned(), "not a regular file"),
+            (Path::new("").to_path_buf(), "absolute path"),
+            (Path::new("relative-hook").to_path_buf(), "absolute path"),
+            (project.path().join("missing-hook"), "not a regular file"),
+        ] {
+            let output = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+                .current_dir(project.path())
+                .env("VERUS_MUTANTS_LIFECYCLE", hook)
+                .args(["run", "--in-place", "--limit", "1"])
+                .output()
+                .unwrap();
+            expect_error(output, reason);
+            assert!(!project.path().join(BACKUP).exists());
+        }
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn interruption_stops_an_oracle_descendant_that_ignores_term() {

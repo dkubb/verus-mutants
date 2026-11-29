@@ -89,8 +89,17 @@ pub fn run(options: RunOptions<'_>) -> Result<()> {
     }
     enable_redundancy(&mut loaded, redundancy, selected_operators);
     let root = &loaded.root;
+    let lifecycle = std::env::var_os("VERUS_MUTANTS_LIFECYCLE").map(PathBuf::from);
+    anyhow::ensure!(
+        in_place || lifecycle.is_none(),
+        "VERUS_MUTANTS_LIFECYCLE requires --in-place"
+    );
     let live = if in_place {
-        Some(InPlace::open(root)?)
+        Some(InPlace::open(
+            root,
+            loaded.config.verification.timeout_seconds,
+            lifecycle,
+        )?)
     } else {
         None
     };
@@ -338,12 +347,59 @@ fn report_baseline(verdict: &baseline::Verdict) {
 struct InPlace {
     target: PathBuf,
     recovery: PathBuf,
+    lifecycle: Option<Lifecycle>,
     _lock: fs::File,
 }
 
+struct Lifecycle {
+    executable: PathBuf,
+    timeout: std::time::Duration,
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Prepare,
+    Applied,
+    Restoring,
+    Restored,
+}
+
+impl Phase {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prepare => "prepare",
+            Self::Applied => "applied",
+            Self::Restoring => "restoring",
+            Self::Restored => "restored",
+        }
+    }
+}
+
+impl Lifecycle {
+    fn notify(&self, source: &Path, phase: Phase, id: &str) -> Result<()> {
+        let phase = phase.name();
+        let hook = crate::process::run_with_timeout(
+            Command::new(&self.executable)
+                .current_dir(source)
+                .args([phase, id])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null()),
+            self.timeout,
+        )
+        .with_context(|| format!("running {phase} lifecycle hook for {id}"))?;
+        let status = hook
+            .status
+            .with_context(|| format!("{phase} lifecycle hook for {id} timed out"))?;
+        anyhow::ensure!(
+            status.success(),
+            "{phase} lifecycle hook for {id} returned {status}"
+        );
+        Ok(())
+    }
+}
+
 impl InPlace {
-    fn open(root: &Path) -> Result<Self> {
-        let root = root.canonicalize().context("resolving the checkout path")?;
+    fn open(root: &Path, timeout_seconds: u64, lifecycle: Option<PathBuf>) -> Result<Self> {
         let state = root.join("target/verus-mutants");
         fs::create_dir_all(&state)?;
         let lock = fs::File::options()
@@ -361,21 +417,69 @@ impl InPlace {
             recovery.display()
         );
         let target = cargo_metadata::MetadataCommand::new()
-            .current_dir(&root)
+            .current_dir(root)
             .no_deps()
             .exec()
             .context("resolving the checkout's Cargo target")?
             .target_directory
             .into_std_path_buf();
         anyhow::ensure!(
-            !target.starts_with(&root) || target.starts_with(root.join("target")),
+            !target.starts_with(root) || target.starts_with(root.join("target")),
             "use target/ or a Cargo target directory outside the checkout for this experiment"
         );
+        if let Some(executable) = &lifecycle {
+            anyhow::ensure!(
+                executable.is_absolute(),
+                "lifecycle executable must be an absolute path"
+            );
+            anyhow::ensure!(
+                executable.is_file(),
+                "lifecycle executable is not a regular file: {}",
+                executable.display()
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                anyhow::ensure!(
+                    fs::metadata(executable)?.permissions().mode() & 0o111 != 0,
+                    "lifecycle file has no executable permissions: {}",
+                    executable.display()
+                );
+            }
+        }
         Ok(Self {
             target,
+            lifecycle: lifecycle.map(|executable| Lifecycle {
+                executable,
+                timeout: std::time::Duration::from_secs(timeout_seconds),
+            }),
             recovery,
             _lock: lock,
         })
+    }
+
+    fn check_source(&self, root: &Path, mutant: &Mutant, bytes: &str) -> Result<()> {
+        let path = root.join(&mutant.file);
+        anyhow::ensure!(
+            path.canonicalize()? == path && fs::symlink_metadata(&path)?.is_file(),
+            "in-place mutation requires a regular checkout path"
+        );
+        anyhow::ensure!(
+            fs::read(&path)? == bytes.as_bytes(),
+            "source changed during mutation; preserving {}. Inspect {} if present",
+            path.display(),
+            self.recovery.display()
+        );
+        Ok(())
+    }
+
+    fn checkpoint(&self, root: &Path, mutant: &Mutant, phase: Phase, bytes: &str) -> Result<()> {
+        self.check_source(root, mutant, bytes)?;
+        if let Some(hook) = &self.lifecycle {
+            hook.notify(root, phase, &mutant.id)?;
+            self.check_source(root, mutant, bytes)?;
+        }
+        Ok(())
     }
 
     fn backup(&self, mutant: &Mutant, original: &str) -> Result<()> {
@@ -389,46 +493,58 @@ impl InPlace {
     }
 }
 
+/// Apply and restore one edit around its oracle, including oracle failures.
 fn with_edit<T>(
     source: &Path,
     mutant: &Mutant,
     live: Option<&InPlace>,
     oracle: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
-    let mutated_path = source.join(&mutant.file);
+    let path = source.join(&mutant.file);
     if live.is_some() {
         anyhow::ensure!(
             mutant
                 .file
                 .components()
-                .all(|c| matches!(c, std::path::Component::Normal(_)))
-                && mutated_path.canonicalize()? == source.canonicalize()?.join(&mutant.file),
+                .all(|component| matches!(component, std::path::Component::Normal(_)))
+                && path.canonicalize()? == path
+                && fs::symlink_metadata(&path)?.is_file(),
             "in-place mutation requires a regular checkout path"
         );
     }
-    let original_source = fs::read_to_string(&mutated_path)
-        .with_context(|| format!("reading {} before mutation", mutated_path.display()))?;
-    let mutated = materialize::mutated_source(&original_source, mutant)?;
+    let original = fs::read_to_string(&path)
+        .with_context(|| format!("reading {} before mutation", path.display()))?;
+    let mutated = materialize::mutated_source(&original, mutant)?;
     if let Some(live) = live {
-        live.backup(mutant, &original_source)?;
+        live.checkpoint(source, mutant, Phase::Prepare, &original)?;
+        live.backup(mutant, &original)?;
+        live.check_source(source, mutant, &original)?;
     }
-    fs::write(&mutated_path, &mutated)
-        .with_context(|| format!("applying mutation to {}", mutated_path.display()))?;
-    let execution = oracle();
-    if let Some(live) = live {
-        anyhow::ensure!(
-            fs::read(&mutated_path)? == mutated.as_bytes(),
-            "source changed during mutation; preserving {}. Original saved at {}",
-            mutated_path.display(),
-            live.recovery.display()
-        );
+    fs::write(&path, &mutated)
+        .with_context(|| format!("applying mutation to {}", path.display()))?;
+    let applied = live.map_or(Ok(()), |live| {
+        live.checkpoint(source, mutant, Phase::Applied, &mutated)
+    });
+    let result = applied.and_then(|()| oracle());
+    let restoration = (|| -> Result<()> {
+        if let Some(live) = live {
+            live.checkpoint(source, mutant, Phase::Restoring, &mutated)?;
+        }
+        fs::write(&path, &original)
+            .with_context(|| format!("restoring {} after mutation", path.display()))?;
+        if let Some(live) = live {
+            live.checkpoint(source, mutant, Phase::Restored, &original)?;
+            fs::remove_file(&live.recovery)?;
+        }
+        Ok(())
+    })();
+    match (result, restoration) {
+        (Err(primary), Err(cleanup)) => {
+            Err(primary.context(format!("restoration failed: {cleanup:#}")))
+        }
+        (result, Ok(())) => result,
+        (Ok(_), Err(cleanup)) => Err(cleanup),
     }
-    fs::write(&mutated_path, original_source)
-        .with_context(|| format!("restoring {} after mutation", mutated_path.display()))?;
-    if let Some(live) = live {
-        fs::remove_file(&live.recovery)?;
-    }
-    execution
 }
 
 fn execute_worker(
@@ -447,7 +563,7 @@ fn execute_worker(
         sandbox = TempDir::new().context("creating campaign worker sandbox")?;
         let source = sandbox.path().join("source");
         materialize::copy_project(root, &source)?;
-        (source, sandbox.path().join("target"))
+        (source.canonicalize()?, sandbox.path().join("target"))
     };
     let log_root = root.join("target/verus-mutants/logs");
     let coordinates = oracle::Worker {
