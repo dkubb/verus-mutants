@@ -583,8 +583,8 @@ fn discover_all(
             .cloned()
             .collect();
         anyhow::ensure!(
-            !verified.is_empty(),
-            "found no Verus workspace packages; expected package.metadata.verus.verify = true or a verus! macro"
+            !verified.is_empty() || loaded.config.rust_mutants.enabled,
+            "found no Verus workspace packages; enable [rust_mutants] for an ordinary Rust workspace, or supply package.metadata.verus.verify = true or a verus! macro"
         );
         mutants.extend(discover::automatic_mutants(
             &loaded.root,

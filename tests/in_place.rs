@@ -137,6 +137,82 @@ fn refuses_to_mutate_a_symlinked_source() {
     );
 }
 
+const RUST_ONLY: &str = "pub fn positive(x: i32) -> bool { x > 0 }";
+
+fn rust_only_project() -> tempfile::TempDir {
+    let fixture = project("exit 1");
+    fs::write(fixture.path().join("src/lib.rs"), RUST_ONLY).unwrap();
+    fixture
+}
+
+fn list_workspace(dir: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+        .args(["list", "--json"])
+        .current_dir(dir)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn requires_enabling_rust_mutation_for_an_unverified_workspace() {
+    let fixture = rust_only_project();
+    expect_error(
+        list_workspace(fixture.path()),
+        "found no Verus workspace packages",
+    );
+}
+
+#[test]
+fn lists_enabled_rust_mutants_in_a_workspace_without_verus() {
+    let project = rust_only_project();
+    let dir = project.path();
+    let rust = RUST_ONLY;
+    let column = rust.rfind('>').unwrap() + 1;
+    let entry = serde_json::json!([{
+        "file":"src/lib.rs", "function":{"function_name":"positive"},
+        "genre":"BinaryOperator", "name":"change positive threshold", "package":"fixture",
+        "replacement":">=", "span":{"start":{"line":1,"column":column},"end":{"line":1,"column":column+1}}
+    }]);
+    fs::write(dir.join("inventory.json"), entry.to_string()).unwrap();
+    fs::write(
+        dir.join(".verus-mutants.toml"),
+        r#"
+[rust_mutants]
+enabled = true
+inventory_command = ['cat', 'inventory.json']
+[rust_mutants.oracle]
+kind = 'command'
+command = ['sh', '-c', 'grep -q "x >= 0" src/lib.rs && touch received-mutant; exit 0']
+"#,
+    )
+    .unwrap();
+    let output = list_workspace(dir);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let inventory: Vec<serde_json::Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0]["campaign"], "rust");
+    let isolated = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+        .current_dir(dir)
+        .args(["run", "--json"])
+        .output()
+        .unwrap();
+    let in_place = run(dir, &[]);
+    for output in [isolated, in_place] {
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["results"].as_array().unwrap().len(), 1);
+        assert_eq!(report["results"][0]["mutant"]["id"], inventory[0]["id"]);
+        assert_eq!(report["results"][0]["outcome"], "survived");
+        expect_error(output, "one or more mutants survived");
+    }
+    assert!(dir.join("received-mutant").is_file());
+    assert_eq!(fs::read_to_string(dir.join("src/lib.rs")).unwrap(), rust);
+    assert!(!dir.join(BACKUP).exists());
+}
+
 #[test]
 #[cfg(unix)]
 fn interruption_stops_an_oracle_descendant_that_ignores_term() {
