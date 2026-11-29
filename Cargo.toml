@@ -30,11 +30,16 @@ sha2 = "0.10"
 tempfile = "3"
 toml = "0.8"
 walkdir = "2"
-wait-timeout = "0.2"
 verus_syn = { version = "=0.0.0-2026-08-02-0125", features = ["full", "visit", "extra-traits"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[target.'cfg(not(any(target_os = "linux", target_vendor = "apple")))'.dependencies]
+wait-timeout = "0.2"
 
 [dev-dependencies]
 pretty_assertions = "1"

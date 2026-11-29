@@ -136,3 +136,47 @@ fn refuses_to_mutate_a_symlinked_source() {
         ORIGINAL
     );
 }
+
+#[test]
+#[cfg(unix)]
+fn interruption_stops_an_oracle_descendant_that_ignores_term() {
+    use std::process::Stdio;
+    use std::thread;
+    use std::time::{Duration, Instant};
+    let project =
+        project("trap 'sleep 0.25; touch target/forwarded; exit 0' TERM; (trap '' TERM INT; echo ready > target/ready; sleep 1; touch target/late) & wait");
+    let dir = project.path();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-verus-mutants"))
+        .current_dir(dir)
+        .args(["run", "--in-place", "--limit", "1"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !dir.join("target/ready").exists() {
+        if started.elapsed() >= Duration::from_secs(120) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &child.id().to_string()])
+                .status();
+            let status = child.wait().unwrap();
+            panic!("oracle failed to report readiness before interruption: {status}");
+        }
+        assert!(child.try_wait().unwrap().is_none());
+        thread::sleep(Duration::from_millis(10));
+    }
+    let signal = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(signal.success());
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    assert!(dir.join("target/forwarded").is_file());
+    thread::sleep(Duration::from_millis(1200));
+    assert!(
+        !dir.join("target/late").exists(),
+        "descendant wrote after interruption completed"
+    );
+    assert!(dir.join(BACKUP).is_file());
+}

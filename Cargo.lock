@@ -132,6 +132,7 @@ dependencies = [
  "libc",
  "pretty_assertions",
  "proc-macro2",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

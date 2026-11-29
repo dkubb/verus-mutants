@@ -16,6 +16,7 @@ use std::sync::{Mutex, Once};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
 use wait_timeout::ChildExt;
 
 /// How long a timed-out command may take to exit after `SIGTERM`.
@@ -34,13 +35,72 @@ pub struct Finished {
 pub fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<Finished> {
     install_interrupt_handler();
     isolate(command);
-    let mut child = command.spawn()?;
+    // Registration and spawn share the interrupt lock. A signal cannot miss
+    // a group between spawning it and publishing its PID.
+    let mut child = {
+        let mut groups = LIVE_GROUPS.lock().expect("live process groups");
+        let child = command.spawn()?;
+        groups.insert(child.id());
+        child
+    };
     let group = child.id();
-    LIVE_GROUPS
-        .lock()
-        .expect("live process groups")
-        .insert(group);
-    let result = wait(&mut child, group, timeout);
+    wait(&mut child, group, timeout)
+}
+
+// Keep the leader's PID reserved through the last signal to its group. A
+// zombie leader is still a member, so the group cannot disappear and reuse
+// its number while an interrupt handler owns the registry lock.
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn leader_exited(pid: rustix::process::Pid) -> rustix::io::Result<bool> {
+    use rustix::process::{waitid, WaitId, WaitIdOptions};
+    rustix::io::retry_on_intr(|| {
+        waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT,
+        )
+    })
+    .map(|event| event.is_some())
+}
+
+#[cfg(any(target_os = "linux", target_vendor = "apple"))]
+fn wait(child: &mut Child, group: u32, timeout: Duration) -> Result<Finished> {
+    use rustix::process::Pid;
+    use std::time::Instant;
+
+    let pid = Pid::from_child(child);
+    let exited = |limit: Duration| -> Result<bool> {
+        let started = Instant::now();
+        loop {
+            if leader_exited(pid)? {
+                return Ok(true);
+            }
+            let Some(remaining) = limit.checked_sub(started.elapsed()) else {
+                return Ok(false);
+            };
+            std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    };
+    let timely = exited(timeout).and_then(|finished| {
+        if !finished {
+            signal_group(group, Signal::Terminate);
+            exited(GRACE)?;
+        }
+        Ok(finished)
+    });
+    {
+        let mut groups = LIVE_GROUPS.lock().expect("live process groups");
+        signal_group(group, Signal::Kill);
+        groups.remove(&group);
+    }
+    let status = child.wait().context("reaping the oracle command")?;
+    Ok(Finished {
+        status: timely?.then_some(status),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn wait(child: &mut Child, group: u32, timeout: Duration) -> Result<Finished> {
+    let result = wait_and_reap(child, group, timeout);
     LIVE_GROUPS
         .lock()
         .expect("live process groups")
@@ -48,7 +108,8 @@ pub fn run_with_timeout(command: &mut Command, timeout: Duration) -> Result<Fini
     result
 }
 
-fn wait(child: &mut Child, group: u32, timeout: Duration) -> Result<Finished> {
+#[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+fn wait_and_reap(child: &mut Child, group: u32, timeout: Duration) -> Result<Finished> {
     if let Some(status) = child.wait_timeout(timeout)? {
         // Background processes the command left behind still share its group.
         signal_group(group, Signal::Kill);
@@ -107,10 +168,37 @@ fn install_interrupt_handler() {
         let installed = ctrlc::set_handler(|| {
             let groups = LIVE_GROUPS
                 .lock()
-                .map(|groups| groups.clone())
-                .unwrap_or_default();
-            for group in groups {
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            for &group in groups.iter() {
                 signal_group(group, Signal::Terminate);
+            }
+            // A wrapper may need time to forward TERM. Keep the registry
+            // locked until all admitted leaders are stopped and reaped.
+            #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+            {
+                use rustix::process::{waitpid, Pid, WaitOptions};
+                let pids: Vec<_> = groups
+                    .iter()
+                    .filter_map(|group| Pid::from_raw((*group).try_into().ok()?))
+                    .collect();
+                let started = std::time::Instant::now();
+                while started.elapsed() < GRACE
+                    && pids
+                        .iter()
+                        .any(|pid| matches!(leader_exited(*pid), Ok(false)))
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                for &group in groups.iter() {
+                    signal_group(group, Signal::Kill);
+                }
+                for pid in pids {
+                    let _ = rustix::io::retry_on_intr(|| waitpid(Some(pid), WaitOptions::empty()));
+                }
+            }
+            #[cfg(not(any(target_os = "linux", target_vendor = "apple")))]
+            for &group in groups.iter() {
+                signal_group(group, Signal::Kill);
             }
             std::process::exit(130);
         });
