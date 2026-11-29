@@ -410,7 +410,12 @@ fn execute_worker(
         (source, sandbox.path().join("target"))
     };
     let log_root = root.join("target/verus-mutants/logs");
-    let commands = baseline_commands(&mutants, verification, worker, dependents)?;
+    let coordinates = oracle::Worker {
+        index: worker,
+        source: &source,
+        target: &target,
+    };
+    let commands = baseline_commands(&mutants, verification, coordinates, dependents)?;
     for (key, baseline) in &commands {
         let command = &baseline.command;
         eprintln!("worker {worker} baseline: {}", command.join(" "));
@@ -602,7 +607,7 @@ struct Baseline {
 fn unique_commands(
     mutants: &[Mutant],
     verification: &config::VerificationConfig,
-    worker: usize,
+    worker: oracle::Worker<'_>,
 ) -> Result<BTreeMap<String, Baseline>> {
     let mut commands = BTreeMap::new();
     for mutant in mutants {
@@ -649,7 +654,7 @@ fn reverify_packages(mutant: &Mutant, dependents: &Dependents) -> Vec<String> {
 fn baseline_commands(
     mutants: &[Mutant],
     verification: &config::VerificationConfig,
-    worker: usize,
+    worker: oracle::Worker<'_>,
     dependents: &Dependents,
 ) -> Result<BTreeMap<String, Baseline>> {
     let (redundancy, ordinary): (Vec<_>, Vec<_>) =
@@ -676,7 +681,7 @@ fn baseline_commands(
 fn baseline_commands_ordinary(
     mutants: &[Mutant],
     verification: &config::VerificationConfig,
-    worker: usize,
+    worker: oracle::Worker<'_>,
 ) -> Result<BTreeMap<String, Baseline>> {
     let mut commands = unique_commands(mutants, verification, worker)?;
     if verification.baseline_command.is_empty()
@@ -771,8 +776,17 @@ mod tests {
             baseline_command: vec!["verify".into(), "-p".into(), "{package}".into()],
             ..config::VerificationConfig::default()
         };
-        let commands =
-            super::baseline_commands(&mutants, &verification, 0, &Default::default()).unwrap();
+        let commands = super::baseline_commands(
+            &mutants,
+            &verification,
+            crate::oracle::Worker {
+                index: 0,
+                source: std::path::Path::new("."),
+                target: std::path::Path::new("target"),
+            },
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(commands.len(), 1);
         let baseline = commands.values().next().unwrap();
         assert_eq!(baseline.command, ["verify", "-p", "fixture"]);

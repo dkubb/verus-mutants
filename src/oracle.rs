@@ -19,25 +19,56 @@ pub struct Execution {
     pub kill: Option<KillLocation>,
 }
 
-/// Expands `{package}`, `{module}`, `{function}` and `{worker}` in a command
-/// template for one mutant on one worker.
+/// Checkout and build locations for one mutation worker.
+#[derive(Clone, Copy)]
+pub struct Worker<'a> {
+    pub index: usize,
+    pub source: &'a std::path::Path,
+    pub target: &'a std::path::Path,
+}
+
+/// Substitute the package, module and function, and the worker index,
+/// source and target paths. Values inserted into the template remain literal.
 ///
 /// `{module}` is the Verus module path of the mutated file, derived from its
 /// path below `src/` (`src/a/b.rs` and `src/a/b/mod.rs` give `a::b`). For
 /// `lib.rs` and `main.rs` it is the package's crate name. `{function}` is the
 /// mutated function, empty for manual mutants.
-pub fn expand(template: &[String], mutant: &Mutant, worker: usize) -> Vec<String> {
-    let package = mutant.oracle.package.as_deref().unwrap_or(&mutant.package);
+pub fn expand(template: &[String], mutant: &Mutant, worker: Worker<'_>) -> Vec<String> {
     let module = module_path(mutant);
-    let function = mutant.function.as_deref().unwrap_or("");
-    let worker = worker.to_string();
+    let index = worker.index.to_string();
+    let source = worker.source.to_string_lossy();
+    let target = worker.target.to_string_lossy();
+    let tokens: [(&str, &str); 6] = [
+        (
+            "{package}",
+            mutant.oracle.package.as_deref().unwrap_or(&mutant.package),
+        ),
+        ("{module}", &module),
+        ("{function}", mutant.function.as_deref().unwrap_or("")),
+        ("{worker}", &index),
+        ("{source}", &source),
+        ("{target}", &target),
+    ];
     template
         .iter()
         .map(|part| {
-            part.replace("{package}", package)
-                .replace("{module}", &module)
-                .replace("{function}", function)
-                .replace("{worker}", &worker)
+            let mut remaining = part.as_str();
+            let mut result = String::with_capacity(remaining.len());
+            while let Some((literal, tail)) = remaining.split_once('{') {
+                result.push_str(literal);
+                if let Some((value, rest)) = tokens.iter().find_map(|(token, value)| {
+                    tail.strip_prefix(&token[1..]).map(|rest| (*value, rest))
+                }) {
+                    result.push_str(value);
+                    remaining = rest;
+                } else {
+                    result.push('{');
+                    remaining = tail;
+                }
+            }
+            result.push_str(remaining);
+            result
         })
         .collect()
 }
@@ -68,7 +99,7 @@ fn module_path(mutant: &Mutant) -> String {
 pub fn command_for(
     mutant: &Mutant,
     verification: &VerificationConfig,
-    worker: usize,
+    worker: Worker<'_>,
 ) -> Result<Vec<String>> {
     let template = if mutant.oracle.command.is_empty() {
         &verification.command
@@ -90,7 +121,15 @@ pub fn execute(
     verification: &VerificationConfig,
     worker: usize,
 ) -> Result<Execution> {
-    let command = command_for(mutant, verification, worker)?;
+    let command = command_for(
+        mutant,
+        verification,
+        Worker {
+            index: worker,
+            source,
+            target,
+        },
+    )?;
     let raw = run_process(source, target, &command, verification.timeout_seconds)?;
     let (outcome, diagnostic) = classify(mutant, raw.returncode, raw.timed_out, &raw.output);
     let kill = (outcome == Outcome::KilledByProof)
@@ -121,7 +160,7 @@ pub fn redundancy_template(verification: &VerificationConfig) -> &[String] {
 pub fn redundancy_command_for(
     mutant: &Mutant,
     verification: &VerificationConfig,
-    worker: usize,
+    worker: Worker<'_>,
     package: &str,
 ) -> Vec<String> {
     let mut scoped = mutant.clone();
@@ -146,7 +185,16 @@ pub fn execute_redundancy(
     let mut ran = Vec::new();
     let mut first_command = Vec::new();
     for package in packages {
-        let command = redundancy_command_for(mutant, verification, worker, package);
+        let command = redundancy_command_for(
+            mutant,
+            verification,
+            Worker {
+                index: worker,
+                source,
+                target,
+            },
+            package,
+        );
         let raw = run_process(source, target, &command, verification.timeout_seconds)?;
         elapsed += raw.elapsed_seconds;
         output.push_str(&format!(
@@ -247,25 +295,6 @@ struct RawExecution {
     output: String,
 }
 
-/// Expands `{source}` and `{target}`, the worker's isolated source tree and
-/// Cargo target directory, when the command runs. A container command mounts
-/// them at the same paths, for example `-v {source}:{source} -w {source}`.
-fn bind_paths(
-    command: &[String],
-    source: &std::path::Path,
-    target: &std::path::Path,
-) -> Vec<String> {
-    let source = source.display().to_string();
-    let target = target.display().to_string();
-    command
-        .iter()
-        .map(|part| {
-            part.replace("{source}", &source)
-                .replace("{target}", &target)
-        })
-        .collect()
-}
-
 fn run_process(
     source: &std::path::Path,
     target: &std::path::Path,
@@ -278,7 +307,6 @@ fn run_process(
     let stdout = File::create(&output_path)?;
     let stderr = stdout.try_clone()?;
     let started = Instant::now();
-    let command = bind_paths(command, source, target);
     let finished = crate::process::run_with_timeout(
         Command::new(&command[0])
             .args(&command[1..])
@@ -418,7 +446,7 @@ fn tail(text: &str, bytes: usize) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{baseline, bind_paths, classify, error_excerpt, expand, passed_test_count};
+    use super::{baseline, classify, error_excerpt, expand, passed_test_count, Worker};
     use crate::model::{Campaign, Mutant, OracleKind, OracleSpec, Outcome};
     use std::path::PathBuf;
 
@@ -519,10 +547,14 @@ mod tests {
         let template: Vec<String> = ["docker", "-v", "{source}:{source}", "-e", "T={target}"]
             .map(String::from)
             .to_vec();
-        let bound = bind_paths(
+        let bound = expand(
             &template,
-            std::path::Path::new("/w/source"),
-            std::path::Path::new("/w/target"),
+            &mutant(OracleKind::Verus),
+            Worker {
+                source: std::path::Path::new("/w/source"),
+                target: std::path::Path::new("/w/target"),
+                index: 0,
+            },
         );
         assert_eq!(
             bound,
@@ -547,7 +579,7 @@ mod tests {
         .collect();
         let mut m = mutant(OracleKind::Verus);
         m.package = "my-crate".into();
-        m.function = Some("run".into());
+        m.function = Some("run-{target}".into());
         for (file, module) in [
             ("crates/x/src/mgr_rc.rs", "mgr_rc"),
             ("crates/x/src/a/b.rs", "a::b"),
@@ -555,7 +587,15 @@ mod tests {
             ("crates/x/src/lib.rs", "my_crate"),
         ] {
             m.file = PathBuf::from(file);
-            let command = expand(&template, &m, 3);
+            let command = expand(
+                &template,
+                &m,
+                Worker {
+                    index: 3,
+                    source: std::path::Path::new("."),
+                    target: std::path::Path::new("target"),
+                },
+            );
             assert_eq!(
                 command,
                 [
@@ -566,7 +606,7 @@ mod tests {
                     "my-crate",
                     "--verify-module",
                     module,
-                    "--fn=run"
+                    "--fn=run-{target}",
                 ],
                 "{file}"
             );
